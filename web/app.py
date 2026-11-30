@@ -52,9 +52,25 @@ def asset_version() -> str:
 
 _sse_subscribers: list[asyncio.Queue] = []
 
+# Latest *effective* (hysteresis-damped) status per monitor, as last pushed by
+# main.py's run_monitor() through broadcast_status(). /api/status serves raw
+# metric rows, whose per-row status is the undamped value — a card reset from
+# those would flip back to green while the monitor is still held at `down`.
+# In memory only: empty after a restart until each monitor's first poll.
+_effective_status: dict[str, str] = {}
+
 
 def broadcast_status(data: dict) -> None:
-    """Push a status update to all connected SSE clients (fire-and-forget)."""
+    """Push a status update to all connected SSE clients (fire-and-forget).
+
+    Also records the payload's effective status for /api/status/effective, so
+    it is kept even when no SSE client is connected.
+    """
+    monitor = data.get("monitor")
+    status = data.get("status")
+    if isinstance(monitor, str) and isinstance(status, str):
+        _effective_status[monitor] = status
+
     payload = json.dumps(data)
     for queue in list(_sse_subscribers):
         try:
@@ -99,6 +115,18 @@ async def index(request: Request) -> HTMLResponse:
 @app.get("/api/status")
 async def api_status() -> list[dict]:
     return await db.get_current_status()
+
+
+@app.get("/api/status/effective")
+async def api_status_effective() -> dict[str, str]:
+    """Each monitor's current *effective* status (after recovery hysteresis),
+    i.e. the same value the SSE stream carries — `{monitor: status}`.
+
+    /api/status rows carry each metric row's raw status, so the dashboard
+    uses this for card colour and /api/status only for the displayed value.
+    A monitor is absent until its first poll since the process started.
+    """
+    return dict(_effective_status)
 
 
 @app.get("/api/quality")

@@ -13,12 +13,17 @@ import platform
 import re
 import shutil
 import subprocess
+import threading
 from typing import Optional
 
 Hop = tuple[int, str, float]
 
 SILENT = "???"
 CLEAN_BELOW_PCT = 5.0
+
+# The in-flight trace subprocess, so shutdown can kill it (terminate_running).
+_running: Optional[subprocess.Popen] = None
+_running_lock = threading.Lock()
 
 #   "  2.|-- 142.254.146.181           40.0%    25   15.1 ..."
 #   "  3.|-- ???                       100.0    10    0.0 ..."
@@ -47,13 +52,45 @@ def _run_trace_impl(target: str, cycles: int) -> Optional[str]:
         if not traceroute:
             return None
         cmd = [traceroute, "-n", "-q", "3", "-w", "2", target]
+    global _running
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=cycles * 2 + 20
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except OSError:
         return None
-    return result.stdout or None
+    with _running_lock:
+        _running = proc
+    try:
+        stdout, _stderr = proc.communicate(timeout=cycles * 2 + 20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        return None
+    except OSError:
+        return None
+    finally:
+        with _running_lock:
+            if _running is proc:
+                _running = None
+    if proc.returncode is not None and proc.returncode < 0:
+        return None  # terminated (shutdown) — a partial report is not a verdict
+    return stdout or None
+
+
+def terminate_running() -> None:
+    """Terminate the in-flight trace subprocess, if any (called at shutdown).
+
+    Unblocks the executor thread running ``run_trace``, which asyncio.run()
+    otherwise joins on exit for up to ``cycles * 2 + 20`` seconds.
+    """
+    with _running_lock:
+        proc = _running
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------

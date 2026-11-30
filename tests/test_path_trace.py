@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from monitors import path_trace
 from monitors.path_trace import analyse_mtr, compact_hops, summarise
@@ -198,39 +198,41 @@ def test_compact_hops_one_line():
 def test_run_trace_non_linux_returns_none():
     # conftest stubs path_trace.run_trace; exercise the real function.
     with patch.object(path_trace.platform, "system", return_value="Windows"), \
-         patch.object(path_trace.subprocess, "run", side_effect=AssertionError):
+         patch.object(path_trace.subprocess, "Popen", side_effect=AssertionError):
         assert path_trace._run_trace_impl("1.1.1.1", 10) is None
 
 
 def test_run_trace_no_binaries_returns_none():
     with patch.object(path_trace.platform, "system", return_value="Linux"), \
          patch.object(path_trace.shutil, "which", return_value=None), \
-         patch.object(path_trace.subprocess, "run", side_effect=AssertionError):
+         patch.object(path_trace.subprocess, "Popen", side_effect=AssertionError):
         assert path_trace._run_trace_impl("1.1.1.1", 10) is None
 
 
-def test_run_trace_prefers_mtr():
-    class Done:
-        stdout = REAL_REPORT
-        returncode = 0
+def _done_popen(stdout: str) -> MagicMock:
+    """A Popen stand-in whose process has already exited cleanly."""
+    proc = MagicMock()
+    proc.communicate.return_value = (stdout, "")
+    proc.returncode = 0
+    return proc
 
+
+def test_run_trace_prefers_mtr():
+    proc = _done_popen(REAL_REPORT)
     with patch.object(path_trace.platform, "system", return_value="Linux"), \
          patch.object(path_trace.shutil, "which", side_effect=lambda b: f"/usr/bin/{b}"), \
-         patch.object(path_trace.subprocess, "run", return_value=Done()) as run:
+         patch.object(path_trace.subprocess, "Popen", return_value=proc) as popen:
         assert path_trace._run_trace_impl("1.1.1.1", 10) == REAL_REPORT
-    cmd = run.call_args.args[0]
+    cmd = popen.call_args.args[0]
     assert cmd == ["/usr/bin/mtr", "-n", "-r", "-c", "10", "1.1.1.1"]
-    assert run.call_args.kwargs["timeout"] == 10 * 2 + 20
+    assert proc.communicate.call_args.kwargs["timeout"] == 10 * 2 + 20
 
 
 def test_run_trace_falls_back_to_traceroute():
-    class Done:
-        stdout = TRACEROUTE_REPORT
-        returncode = 0
-
     with patch.object(path_trace.platform, "system", return_value="Linux"), \
          patch.object(path_trace.shutil, "which",
                       side_effect=lambda b: "/usr/sbin/traceroute" if b == "traceroute" else None), \
-         patch.object(path_trace.subprocess, "run", return_value=Done()) as run:
+         patch.object(path_trace.subprocess, "Popen",
+                      return_value=_done_popen(TRACEROUTE_REPORT)) as popen:
         assert path_trace._run_trace_impl("1.1.1.1", 10) == TRACEROUTE_REPORT
-    assert run.call_args.args[0] == ["/usr/sbin/traceroute", "-n", "-q", "3", "-w", "2", "1.1.1.1"]
+    assert popen.call_args.args[0] == ["/usr/sbin/traceroute", "-n", "-q", "3", "-w", "2", "1.1.1.1"]

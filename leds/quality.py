@@ -70,9 +70,10 @@ def _score_ping(results: list[MonitorResult], cfg: dict) -> float:
     for r in results:
         # The LAN gateway leg ("gateway 192.168.86.1") is a fault-location
         # probe, not an internet quality measure: a perfect sub-millisecond
-        # LAN hop would dilute the score. A dead gateway still drives ping
-        # status to down, and the internet targets then score 0 anyway.
-        if r.target.startswith("gateway"):
+        # LAN hop would dilute the score. A dead gateway takes the internet
+        # targets down with it, and they then score 0 anyway. The trailing
+        # space keeps a real target such as "gateway.example.net" scored.
+        if r.target.startswith("gateway "):
             continue
         by_target.setdefault(r.target, {})[r.metric] = r.value
 

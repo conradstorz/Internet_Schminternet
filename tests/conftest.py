@@ -11,7 +11,8 @@ Every test therefore gets:
     (tests that exercise the trigger re-stub it with their own fake);
   * the gateway detection cache cleared before and after;
   * ``main``'s trace bookkeeping (in-flight task, cooldown clock) reset;
-  * ``main``'s hysteresis pending state (``_monitor_pending``) cleared.
+  * ``main``'s hysteresis pending state (``_monitor_pending``) cleared;
+  * ``web.app``'s effective-status cache (``_effective_status``) cleared.
 """
 
 from __future__ import annotations
@@ -40,6 +41,15 @@ def _reset_trace_state() -> None:
     main._monitor_pending = {}
 
 
+def _reset_effective_status() -> None:
+    # web.app caches the last broadcast effective status per monitor for
+    # /api/status/effective; a test that drives run_monitor must not leave
+    # one behind for the next. Lazy for the same reason as main above.
+    web_app = sys.modules.get("web.app")
+    if web_app is not None:
+        web_app._effective_status.clear()
+
+
 @pytest.fixture(autouse=True)
 def _isolate_fault_localisation(monkeypatch):
     monkeypatch.setattr(path_trace, "run_trace", lambda *_a, **_kw: None)
@@ -48,6 +58,8 @@ def _isolate_fault_localisation(monkeypatch):
     monkeypatch.setattr(gateway, "_ping_once", lambda *_a, **_kw: "")
     gateway.reset()
     _reset_trace_state()
+    _reset_effective_status()
     yield
     gateway.reset()
     _reset_trace_state()
+    _reset_effective_status()

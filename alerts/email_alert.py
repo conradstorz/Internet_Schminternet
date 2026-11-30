@@ -83,15 +83,27 @@ class EmailAlerter:
             else:
                 await db.update_alert_attempt(row["id"])
 
-    async def send_recovery(self, monitor: str, description: str, created_at: str) -> None:
-        """Emit a 'monitor has RECOVERED' email and clear the cooldown."""
+    async def send_recovery(
+        self, monitor: str, description: str, created_at: str, new_status: str = "ok"
+    ) -> None:
+        """Emit a 'monitor is no longer down' email and clear the cooldown.
+
+        *new_status* is the status the monitor left ``down`` for. Anything
+        other than ``ok`` (i.e. ``degraded``) is worded as a partial recovery
+        so the email never claims the monitor is OK.
+        """
         if not self._enabled():
             return
 
-        subject = f"[Schminternet] {monitor.upper()} has RECOVERED"
+        if new_status == "ok":
+            subject = f"[Schminternet] {monitor.upper()} has RECOVERED"
+            status_line = "OK (recovered)"
+        else:
+            subject = f"[Schminternet] {monitor.upper()} no longer DOWN (now {new_status.upper()})"
+            status_line = f"{new_status.upper()} (no longer down)"
         body = (
             f"Monitor:          {monitor}\n"
-            f"Status:           OK (recovered)\n"
+            f"Status:           {status_line}\n"
             f"Details:          {description}\n"
             f"Event time (UTC): {created_at}\n"
         )
