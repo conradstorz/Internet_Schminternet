@@ -62,7 +62,7 @@ Two `state` keys classify the previous stop: `shutdown_at` (written on clean SIG
 - `GET /api/status` — latest row per (monitor, target, metric)
 - `GET /api/status/effective` — `{monitor: effective status}` (after recovery hysteresis; the same value as the SSE `status`), cached in memory by `broadcast_status` in `web.app._effective_status`; empty after a restart until each monitor's first poll. Dashboard cards take their status from this and only their displayed value from `/api/status` (skipping ping's `gateway <addr>` rows), so a held status does not flicker against the raw rows. `tests/conftest.py` clears the cache between tests.
 - `GET /api/metrics/{monitor}?hours=24` — time-series for one monitor
-- `GET /api/events?limit=50` — status-change/IP-change/startup/path-trace event log (`event_type`: `status_change`, `ip_change`, `startup`, `path_trace`; the dashboard timeline colours only `status_change` markers by status)
+- `GET /api/events?limit=50` — status-change/IP-change/startup/path-trace event log (`event_type`: `status_change`, `ip_change`, `startup`, `path_trace`; the dashboard timeline colours only `status_change` markers by status, and a cluster dot takes the worst such status among its events via `worstStatus`)
 - `GET /partials/events` — same data as a Jinja fragment
 - `GET /api/quality` — the rank-sorted LED strip's current scores, overall score, ranked order and hex colours; lets the strip be verified without hardware
 - `GET /stream` — SSE; one JSON object (`monitor`, `status`, `results[]`) per poll cycle, 15 s keepalive comments, per-client bounded queue that drops on overflow

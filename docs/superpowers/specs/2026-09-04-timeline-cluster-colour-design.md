@@ -1,7 +1,7 @@
 # Timeline Cluster Colour — Design
 
 **Date:** 2026-09-04
-**Status:** Approved, pending implementation
+**Status:** Implemented 2026-11-30
 
 ## Problem
 

@@ -287,6 +287,27 @@ function clusterMarkers(events, thresholdPx = 10) {
 }
 
 /**
+ * Worst health status among a group of timeline events, for colouring a
+ * cluster dot. Precedence is down > degraded > ok. Only `status_change`
+ * events are ranked — the same rule as the timeline's single-dot colour —
+ * so a path_trace, startup or ip_change event never colours a cluster even
+ * if it carries a `new_status`. An empty array, or no ranked status, gives
+ * "unknown" (grey). Pure — no DOM; never throws on malformed input.
+ * Uses the file's shared STATUS_RANK precedence.
+ *   worstStatus(events) -> "down" | "degraded" | "ok" | "unknown"
+ */
+function worstStatus(events) {
+  let worst = "unknown";
+  if (!Array.isArray(events)) return worst;
+  for (const ev of events) {
+    if (!ev || ev.event_type !== "status_change") continue;
+    const rank = Object.prototype.hasOwnProperty.call(STATUS_RANK, ev.new_status) ? STATUS_RANK[ev.new_status] : 0;
+    if (rank > (STATUS_RANK[worst] || 0)) worst = ev.new_status;
+  }
+  return worst;
+}
+
+/**
  * Downsample a time series into evenly-spaced time buckets so a wide window
  * of dense samples (e.g. 24 h of ping data) can be plotted legibly. Pure —
  * no DOM.
@@ -404,7 +425,7 @@ function heatmapGrid(points, { cols = 60, rows = 12 } = {}) {
   return { cells, maxCount, xMin, xMax, yMax };
 }
 
-const Dashboard = { percentile, clampSeries, clusterMarkers, bucketSeries, heatmapGrid, renderQualityStrip };
+const Dashboard = { percentile, clampSeries, clusterMarkers, worstStatus, bucketSeries, heatmapGrid, renderQualityStrip };
 if (typeof window !== "undefined") window.Dashboard = Dashboard;
 
 // ---------------------------------------------------------------------------
@@ -936,11 +957,6 @@ function timelineStatusColor(status) {
 // status: a path_trace event also carries the degraded/down transition that
 // triggered it, but it is diagnostic detail, not a second status change, so
 // it gets the same neutral colour as startup / ip_change.
-function timelineEventColor(ev) {
-  if (ev.event_type === "status_change") return timelineStatusColor(ev.new_status);
-  return "var(--unknown)";
-}
-
 const EVENT_TYPE_LABELS = {
   status_change: "status change",
   ip_change: "IP change",
@@ -1024,9 +1040,9 @@ function renderTimelineMarkers(track, events, start, end) {
     const el = document.createElement("div");
     el.className = isCluster ? "timeline-marker cluster" : "timeline-marker";
     el.style.left = `${cluster.x}px`;
-    el.style.background = isCluster
-      ? "var(--muted)"
-      : timelineEventColor(cluster.events[0]);
+    // worstStatus ranks only status_change events, so a single event and a
+    // cluster share one path: other event types stay grey.
+    el.style.background = timelineStatusColor(Dashboard.worstStatus(cluster.events));
     el.tabIndex = 0;
     if (isCluster) el.textContent = String(cluster.events.length);
 

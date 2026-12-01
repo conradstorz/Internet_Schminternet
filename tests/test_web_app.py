@@ -228,3 +228,13 @@ class TestQualityStripPreviewBreathes:
         html = client.get("/").text
         assert "#quality-strip.stalled .quality-swatch" in html
         assert "animation-play-state: paused" in html
+
+
+def test_timeline_clusters_are_coloured_by_worst_status(client):
+    """Cluster dots take the worst status of their events, not flat grey."""
+    res = client.get("/static/main.js")
+    assert res.status_code == 200
+    js = res.text
+    assert "function worstStatus(events)" in js
+    assert "Dashboard.worstStatus(cluster.events)" in js
+    assert '"var(--muted)"' not in js
