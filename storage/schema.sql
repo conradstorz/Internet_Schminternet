@@ -18,7 +18,7 @@ CREATE INDEX IF NOT EXISTS idx_metrics_monitor_ts      ON metrics (monitor, time
 CREATE TABLE IF NOT EXISTS events (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp       TEXT NOT NULL,
-    event_type      TEXT NOT NULL,   -- "status_change" | "ip_change"
+    event_type      TEXT NOT NULL,   -- "status_change" | "ip_change" | "startup" | "path_trace"
     monitor         TEXT NOT NULL,
     description     TEXT,
     previous_status TEXT,

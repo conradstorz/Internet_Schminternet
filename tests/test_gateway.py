@@ -76,7 +76,7 @@ class TestChooseGateway:
     def test_docker_bridge_then_lan_router(self):
         # Measured live in the schminternet container on hpz440.
         hops = ["172.25.0.1", "192.168.86.1", "142.254.146.181"]
-        assert _choose_gateway(hops) == "192.168.86.1"
+        assert _choose_gateway(hops, bridge="172.25.0.1") == "192.168.86.1"
 
     def test_pi_on_lan_first_hop_is_the_answer(self):
         assert _choose_gateway(["192.168.86.1", "142.254.146.181"]) == "192.168.86.1"
@@ -92,7 +92,10 @@ class TestChooseGateway:
         assert _choose_gateway(["10.0.0.1", "100.64.1.1"]) == "10.0.0.1"
 
     def test_all_rfc1918_ranges(self):
-        assert _choose_gateway(["10.0.0.1", "172.16.5.1", "192.168.0.1", "8.8.8.8"]) == "192.168.0.1"
+        # First private hop wins (review finding A); each range counts as private.
+        assert _choose_gateway(["10.0.0.1", "172.16.5.1", "192.168.0.1", "8.8.8.8"]) == "10.0.0.1"
+        assert _choose_gateway(["172.16.5.1", "8.8.8.8"]) == "172.16.5.1"
+        assert _choose_gateway(["192.168.0.1", "8.8.8.8"]) == "192.168.0.1"
 
     def test_172_outside_slash12_is_public(self):
         assert _choose_gateway(["172.32.0.1"]) is None
@@ -165,6 +168,7 @@ async def test_resolve_auto_detects_once_and_caches(caplog):
         return ["172.25.0.1", "192.168.86.1", "142.254.146.181"]
 
     with patch.object(gateway.platform, "system", return_value="Linux"), \
+         patch.object(gateway, "_container_bridge", return_value="172.25.0.1"), \
          patch.object(gateway, "_walk_sync", walk), \
          patch.object(gateway, "_confirm_sync", return_value=True), \
          caplog.at_level(logging.INFO, logger="monitors.gateway"):

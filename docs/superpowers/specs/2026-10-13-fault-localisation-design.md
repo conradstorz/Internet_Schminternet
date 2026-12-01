@@ -58,6 +58,18 @@ On a Pi on the LAN, TTL 1 is the answer directly.
   otherwise ping would read `down` forever.
 - Log the detected gateway at INFO once.
 
+> **Revised 2026-11-30 (code review).** Two rules above proved wrong in
+> practice. (1) "Last private hop" picks an ISP router that uses 10.x, or the
+> modem in double-NAT, and on a boot before the network was ready it chose the
+> bridge itself: the live container cached `172.25.0.1` on 2026-11-29 and
+> blamed every fault on "beyond your router". Detection now skips the
+> container's own bridge (default gateway from `/proc/net/route`, only when
+> `/.dockerenv` or `/run/.containerenv` exists and no `docker0`/`br-*`
+> interface is present) and takes the **first** private hop after it; a silent
+> or public hop there yields `None`, never the bridge. (2) A negative result
+> is no longer permanent: it is retried every 10 minutes, with the WARNING
+> logged once per process. A found gateway is still cached for the process.
+
 ### Ping monitor changes (`monitors/ping.py`)
 
 - The gateway is pinged in the **same `asyncio.gather`** as the other targets

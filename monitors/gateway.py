@@ -3,13 +3,27 @@
 The kernel default route is the wrong answer inside Docker: in the
 ``schminternet`` container it is the bridge (e.g. ``172.25.0.1``), which is
 always 0% loss. Instead we walk TTL-limited pings toward a public address and
-take the **last private (RFC1918) hop before the first public hop** — on
-hpz440's container TTL 1 is the bridge, TTL 2 the LAN router (the answer),
-TTL 3 public; on a Pi on the LAN, TTL 1 is the answer directly.
+take the **first private (RFC1918) hop after the container's own bridge** —
+on hpz440's container TTL 1 is the bridge (skipped), TTL 2 the LAN router (the
+answer); on a Pi on the LAN, TTL 1 is the answer directly. "First", not
+"last": ISPs often use 10.x on their early hops, and a double-NAT modem sits
+beyond the user's router, so the last private hop can belong to the ISP.
 
-Detection runs once per process (first ping poll) and is cached here.
+The bridge is the kernel default gateway from ``/proc/net/route``, skipped
+only when running in a container (``/.dockerenv`` or ``/run/.containerenv``)
+whose route table shows no ``docker0``/``br-*`` interface (i.e. not
+``network_mode: host``, where the default gateway *is* the router). If the hop
+after the bridge is silent or public the result is ``None`` — never the
+bridge, which would always read 0% loss and hide every LAN fault.
+
+A positive result is cached for the process lifetime. A negative one (no
+private hop, or the found hop ignores a confirming ping) is retried after
+``_RETRY_SECONDS``: detection runs on the first poll after boot, often before
+the router is up. The WARNING is logged once per process.
+
 Linux only: on any other OS ``"auto"`` resolves to ``None`` without spawning a
-subprocess. See docs/superpowers/specs/2026-10-13-fault-localisation-design.md.
+subprocess, cached permanently. See
+docs/superpowers/specs/2026-10-13-fault-localisation-design.md.
 """
 
 from __future__ import annotations
@@ -17,9 +31,13 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import os
 import platform
 import re
+import socket
+import struct
 import subprocess
+import time
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -33,6 +51,8 @@ _PRIVATE_NETS = (
 
 _FALLBACK_PROBE = "1.1.1.1"
 _MAX_TTL = 4
+_CONTAINER_MARKERS = ("/.dockerenv", "/run/.containerenv")
+_RETRY_SECONDS = 600.0  # back-off before re-running a failed auto-detect
 
 # "From 192.168.86.1 icmp_seq=1 Time to live exceeded"
 # "From _gateway (172.25.0.1) icmp_seq=1 Time to live exceeded"
@@ -45,16 +65,24 @@ _ECHO_REPLY_RE = re.compile(
     r"bytes from\s+([^\s:]+)(?:\s+\(([^)]+)\))?:", re.IGNORECASE
 )
 
-# Module-level cache: detection runs at most once per process.
+# Module-level cache.
+# _resolved: a final answer is held in _gateway (a detected address, or None
+#            on a non-Linux OS). Never set by a failed detection.
+# _retry_at: time.monotonic() before which a failed detection is not re-run.
+# _warned:   the failed-detection WARNING has been logged (once per process).
 _resolved = False
 _gateway: Optional[str] = None
+_retry_at: Optional[float] = None
+_warned = False
 
 
 def reset() -> None:
-    """Forget the cached detection result (tests)."""
-    global _resolved, _gateway
+    """Forget the cached result, retry back-off and warn-once flag (tests)."""
+    global _resolved, _gateway, _retry_at, _warned
     _resolved = False
     _gateway = None
+    _retry_at = None
+    _warned = False
 
 
 # ---------------------------------------------------------------------------
@@ -84,14 +112,38 @@ def _is_private(addr: str) -> bool:
     return any(ip in net for net in _PRIVATE_NETS)
 
 
-def _choose_gateway(hops: list[Optional[str]]) -> Optional[str]:
-    """Last private hop before the first public (or silent / unparseable) hop."""
+def _choose_gateway(
+    hops: list[Optional[str]], bridge: Optional[str] = None
+) -> Optional[str]:
+    """First private hop, after skipping the container *bridge* at TTL 1.
+
+    None when that hop is silent, unparseable or public — inside a container
+    that means "not found yet", never the bridge itself.
+    """
+    if bridge is not None and hops and hops[0] == bridge:
+        hops = hops[1:]
+    if not hops or hops[0] is None or not _is_private(hops[0]):
+        return None
+    return hops[0]
+
+
+def _parse_proc_net_route(text: str) -> tuple[Optional[str], set[str]]:
+    """(default gateway address, interface names) from /proc/net/route text."""
     gateway: Optional[str] = None
-    for hop in hops:
-        if hop is None or not _is_private(hop):
-            break
-        gateway = hop
-    return gateway
+    ifaces: set[str] = set()
+    for line in (text or "").splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 8:
+            continue
+        try:
+            dest, gw, flags, mask = (int(fields[i], 16) for i in (1, 2, 3, 7))
+        except ValueError:
+            continue
+        ifaces.add(fields[0])
+        # 0.0.0.0/0 with RTF_UP | RTF_GATEWAY; addresses are little-endian hex.
+        if gateway is None and dest == 0 and mask == 0 and flags & 0x3 == 0x3:
+            gateway = socket.inet_ntoa(struct.pack("<I", gw))
+    return gateway, ifaces
 
 
 def _probe_target(targets: list[str]) -> str:
@@ -112,8 +164,31 @@ def _probe_target(targets: list[str]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Subprocess-backed helpers (Linux, run in an executor)
+# OS-backed helpers (Linux, run in an executor)
 # ---------------------------------------------------------------------------
+
+def _read_text(path: str) -> Optional[str]:
+    try:
+        with open(path, encoding="ascii", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _container_bridge() -> Optional[str]:
+    """The container's bridge gateway (the TTL-1 hop to skip), or None.
+
+    None outside a container, and in a host-networked one: there the route
+    table shows the host's docker0/br-* bridges and the default gateway is the
+    real router.
+    """
+    if not any(os.path.exists(p) for p in _CONTAINER_MARKERS):
+        return None
+    gateway, ifaces = _parse_proc_net_route(_read_text("/proc/net/route") or "")
+    if any(i == "docker0" or i.startswith("br-") for i in ifaces):
+        return None
+    return gateway
+
 
 def _ping_once(args: list[str]) -> str:
     try:
@@ -144,24 +219,19 @@ def _confirm_sync(addr: str) -> bool:
     return _ECHO_REPLY_RE.search(_ping_once(["-c", "3", "-W", "1", addr])) is not None
 
 
-def _detect_sync(probe: str) -> Optional[str]:
+def _detect_sync(probe: str) -> tuple[Optional[str], Optional[str]]:
+    """``(gateway, None)`` on success, else ``(None, reason)`` for the log."""
+    bridge = _container_bridge()
     hops = _walk_sync(probe)
-    found = _choose_gateway(hops)
+    found = _choose_gateway(hops, bridge)
     if found is None:
-        logger.warning(
-            "LAN gateway auto-detect found no private hop toward %s (hops: %s); "
-            "gateway ping leg disabled",
-            probe, hops,
+        return None, (
+            f"LAN gateway auto-detect found no private hop toward {probe} "
+            f"(hops: {hops}, container bridge: {bridge})"
         )
-        return None
     if not _confirm_sync(found):
-        logger.warning(
-            "LAN gateway %s does not answer ping (ICMP ignored?); gateway ping leg disabled",
-            found,
-        )
-        return None
-    logger.info("LAN gateway detected: %s", found)
-    return found
+        return None, f"LAN gateway {found} does not answer ping (ICMP ignored?)"
+    return found, None
 
 
 # ---------------------------------------------------------------------------
@@ -172,10 +242,10 @@ async def resolve(config: dict) -> Optional[str]:
     """Return the gateway address to ping, or None when the leg is off.
 
     ``monitors.ping.gateway``: ``"auto"`` (default), an explicit address, or
-    ``None``/``False`` to disable. Auto-detection runs once and is cached for
-    the process lifetime, including a negative result.
+    ``None``/``False`` to disable. A detected gateway is cached for the
+    process lifetime; a failed detection is retried after ``_RETRY_SECONDS``.
     """
-    global _resolved, _gateway
+    global _resolved, _gateway, _retry_at, _warned
 
     setting = config.get("monitors", {}).get("ping", {}).get("gateway", "auto")
     if not setting:
@@ -184,15 +254,32 @@ async def resolve(config: dict) -> Optional[str]:
         return str(setting)
     if _resolved:
         return _gateway
+    if _retry_at is not None and time.monotonic() < _retry_at:
+        return None
 
     if platform.system() != "Linux":
         logger.debug("LAN gateway auto-detect is Linux-only; gateway ping leg off")
-        found = None
-    else:
-        targets = config.get("monitors", {}).get("ping", {}).get("targets", [])
-        loop = asyncio.get_running_loop()
-        found = await loop.run_in_executor(None, _detect_sync, _probe_target(targets))
+        _resolved = True
+        return None
 
+    targets = config.get("monitors", {}).get("ping", {}).get("targets", [])
+    loop = asyncio.get_running_loop()
+    found, reason = await loop.run_in_executor(None, _detect_sync, _probe_target(targets))
+
+    if found is None:
+        _retry_at = time.monotonic() + _RETRY_SECONDS
+        minutes = int(_RETRY_SECONDS // 60)
+        if not _warned:
+            logger.warning(
+                "%s; gateway ping leg off, retrying every %d min", reason, minutes
+            )
+            _warned = True
+        else:
+            logger.debug("%s; retrying in %d min", reason, minutes)
+        return None
+
+    logger.info("LAN gateway detected: %s", found)
     _gateway = found
     _resolved = True
+    _retry_at = None
     return found

@@ -189,7 +189,11 @@ async def test_recovery_lands_on_worst_confirming_status(env):
     assert main._monitor_status["ping"] == "degraded"
     changes = await _status_changes()
     assert [(e["previous_status"], e["new_status"]) for e in changes] == [("down", "degraded")]
-    env["alerter"].send_recovery.assert_not_called()
+    # Leaving down for degraded is a recovery from down: email (worded as
+    # degraded), queue flush and cooldown clear, like down -> ok.
+    env["alerter"].send_recovery.assert_called_once()
+    assert env["alerter"].send_recovery.call_args.kwargs["new_status"] == "degraded"
+    env["alerter"].flush_alert_queue.assert_called_once()
 
 
 async def test_interrupted_recovery_restarts_count(env):

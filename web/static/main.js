@@ -2,7 +2,8 @@
  * Internet Schminternet — dashboard client script
  *
  * Responsibilities:
- *  1. Poll /api/status every 10 s and update status cards
+ *  1. Poll /api/status (values) and /api/status/effective (damped status)
+ *     every 10 s and update status cards
  *  2. Connect to /stream (SSE) for immediate card refreshes
  *  3. Render three Chart.js line charts from /api/metrics/{monitor}
  */
@@ -40,15 +41,35 @@ function setCard(monitor, status, displayValue) {
   if (val && displayValue !== undefined) val.textContent = displayValue;
 }
 
+/** Ping's LAN-gateway diagnostic rows (target "gateway <addr>") never drive a card's value. */
+function isGatewayTarget(target) {
+  return String(target || "").startsWith("gateway ");
+}
+
+/** Raw-status rank for the "worst wins" fallback, matching main.py. */
+const STATUS_RANK = { down: 3, degraded: 2, ok: 1 };
+
 /**
  * Update all status cards from the flat array returned by /api/status.
  * The API returns one row per (monitor, target, metric) combination; we pick
- * the most representative metric for each monitor card.
+ * the most representative metric for each monitor card's value. Row statuses
+ * are raw, so the card's status comes from `effective` (/api/status/effective,
+ * the same damped status SSE carries) and falls back to the worst raw row only
+ * for a monitor with no effective status yet.
  */
-function applyStatusRows(rows) {
-  // Index into { "monitor:metric": row } keeping the latest timestamp per key
+function applyStatusRows(rows, effective = {}) {
+  // Index into { "monitor:metric": row } keeping the latest timestamp per key,
+  // and the worst raw status per monitor for the fallback.
   const latest = {};
+  const worst = {};
   for (const row of rows) {
+    // Gateway rows drive neither the value nor the status (main.py ignores
+    // them in its worst-wins collapse too).
+    if (isGatewayTarget(row.target)) continue;
+    const w = worst[row.monitor];
+    if (!w || (STATUS_RANK[row.status] || 0) > (STATUS_RANK[w] || 0)) {
+      worst[row.monitor] = row.status;
+    }
     const key = `${row.monitor}:${row.metric}`;
     if (!latest[key] || row.timestamp > latest[key].timestamp) {
       latest[key] = row;
@@ -66,7 +87,7 @@ function applyStatusRows(rows) {
         ? cfg.format(row.value, row.message)
         : "err";
 
-    setCard(monitor, row.status, display);
+    setCard(monitor, effective[monitor] || worst[monitor] || row.status, display);
   }
 }
 
@@ -78,7 +99,12 @@ async function fetchStatus() {
   try {
     const res  = await fetch("/api/status");
     const rows = await res.json();
-    applyStatusRows(rows);
+    // A failure here only loses the damped status (cards fall back to raw);
+    // it must not mark the whole poll as failed.
+    const effective = await fetch("/api/status/effective")
+      .then((r) => r.json())
+      .catch(() => ({}));
+    applyStatusRows(rows, effective);
 
     // The address itself is not in /api/status — metrics rows have no message
     // column — so read it from the state the ip monitor keeps.
@@ -164,7 +190,7 @@ function connectSSE() {
     const cfg = CARD_METRIC[monitor];
     if (!cfg) return;
 
-    const relevant = results.find((r) => r.metric === cfg.metric);
+    const relevant = results.find((r) => r.metric === cfg.metric && !isGatewayTarget(r.target));
     const display = relevant
       ? monitor === "ip"
         ? relevant.message || "—"

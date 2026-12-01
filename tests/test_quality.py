@@ -119,6 +119,15 @@ class TestScorePing:
         ]
         assert score_monitor("ping", results, PING_CFG) == 0.0
 
+    def test_target_named_gateway_hostname_still_scored(self):
+        # Only the "gateway <addr>" diagnostic leg is skipped, not a real
+        # target whose hostname happens to start with "gateway".
+        results = [
+            _result("ping", "gateway.example.net", "latency_ms", 100.0),
+            _result("ping", "gateway.example.net", "packet_loss_pct", 0.0),
+        ]
+        assert score_monitor("ping", results, PING_CFG) == pytest.approx(0.6, abs=0.01)
+
 
 # ---------------------------------------------------------------------------
 # dns

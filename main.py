@@ -335,9 +335,12 @@ async def run_monitor(monitor_name: str, results: list[MonitorResult]) -> None:
 
     await db.insert_metrics(results)
 
-    # Raw status for this poll (worst wins across its rows).
+    # Raw status for this poll (worst wins across its rows). Ping's
+    # "gateway <addr>" rows are diagnostic only (they feed the fault-location
+    # message): persisted and broadcast, but they must not drive the status,
+    # or a router that rate-limits ICMP would raise a "No detail" ping alert.
     raw_status = max(
-        (r.status for r in results),
+        (r.status for r in results if not r.target.startswith("gateway ")),
         key=lambda s: hysteresis.SEVERITY.get(s, 0),
         default="unknown",
     )
@@ -405,7 +408,11 @@ async def run_monitor(monitor_name: str, results: list[MonitorResult]) -> None:
         )
 
     # Path trace on episode onset — independent of whether email is configured.
-    _maybe_trace(monitor_name, previous, new_status)
+    # Diagnostic only: a failure here must never block alerts, events or SSE.
+    try:
+        _maybe_trace(monitor_name, previous, new_status)
+    except Exception:
+        logger.exception("Path trace trigger failed for %s", monitor_name)
 
     # ── Transition-based alerts ────────────────────────────────────────────
     if _alerter and previous != new_status:
@@ -475,6 +482,17 @@ async def run_monitor(monitor_name: str, results: list[MonitorResult]) -> None:
             await _clear_degraded_state(monitor_name)
 
         elif new_status == "degraded" and previous != "degraded":
+            if previous == "down":
+                # Leaving down (common under hysteresis, which lands recovery
+                # on the worst confirming raw status): send the recovery email
+                # (worded as degraded, which also clears the cooldown) and drain
+                # the queue, exactly as down -> ok does. The degraded episode
+                # then starts below; the -> down branch already cleared any
+                # degraded state, so accumulation seeds it fresh.
+                await _alerter.send_recovery(
+                    monitor_name, "No longer down; still degraded", ts, new_status="degraded"
+                )
+                await _alerter.flush_alert_queue()
             # Onset: log the transition event
             await db.insert_event(
                 {
@@ -572,24 +590,43 @@ def _maybe_trace(monitor_name: str, previous: str, new_status: str) -> Optional[
         return None
 
     ping_cfg = _monitor_configs.get("ping", {}) or {}
-    trace_cfg = ping_cfg.get("trace") or {}
+    trace_cfg = ping_cfg.get("trace")
+    if not isinstance(trace_cfg, dict):
+        trace_cfg = {}
     if not trace_cfg.get("enabled", True):
         return None
     if _trace_task is not None and not _trace_task.done():
         return None
 
-    cooldown_s = float(trace_cfg.get("cooldown_minutes", 15)) * 60
+    # `is None`, not `or`: a YAML null falls back, but a deliberate 0 is kept.
+    cooldown_minutes = trace_cfg.get("cooldown_minutes")
+    if cooldown_minutes is None:
+        cooldown_minutes = 15
+    cooldown_s = float(cooldown_minutes) * 60
     now = time.monotonic()
     if _last_trace_started is not None and now - _last_trace_started < cooldown_s:
         return None
 
     targets = ping_cfg.get("targets") or ["1.1.1.1"]
     target = trace_cfg.get("target") or targets[0]
-    cycles = int(trace_cfg.get("cycles", 20))
+    cycles = trace_cfg.get("cycles")
+    cycles = 20 if cycles is None else int(cycles)
 
     _last_trace_started = now
     _trace_task = asyncio.create_task(_run_path_trace(target, cycles, previous, new_status))
     return _trace_task
+
+
+def _stop_trace() -> None:
+    """Cancel an in-flight path trace and kill its subprocess (shutdown).
+
+    Cancelling the task alone does not stop the executor thread, and
+    asyncio.run() joins that thread on exit, so a running mtr (up to
+    cycles*2+20 s) would otherwise hold up shutdown.
+    """
+    if _trace_task is not None and not _trace_task.done():
+        _trace_task.cancel()
+    path_trace.terminate_running()
 
 
 async def _run_path_trace(target: str, cycles: int, previous: str, new_status: str) -> None:
@@ -812,6 +849,7 @@ async def main() -> None:
     await db.set_state("shutdown_at", datetime.now(timezone.utc).isoformat())
     logger.info("Shutting down…")
     scheduler.shutdown(wait=False)
+    _stop_trace()
     server.should_exit = True
     await server_task
     if _led:
